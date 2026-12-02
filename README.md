@@ -109,7 +109,7 @@ brief in three places:
 
 ## Build and run
 
-- Android Studio with its bundled JDK, AGP 9.4.1 and Gradle 9.6.0.
+- Android Studio with its bundled JDK, AGP 9.5.3 and Gradle 9.6.0.
 - minSdk 33, targetSdk 37, Java 11.
 - Tested on a Pixel 7 Pro emulator running API 33.
 
