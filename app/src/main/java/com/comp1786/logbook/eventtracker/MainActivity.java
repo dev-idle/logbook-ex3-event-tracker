@@ -2,6 +2,7 @@ package com.comp1786.logbook.eventtracker;
 
 import android.content.Intent;
 import android.os.Bundle;
+import android.util.Pair;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
@@ -63,6 +64,11 @@ public class MainActivity extends AppCompatActivity implements EventAdapter.OnEv
     private ListPopupWindow moreMenu;
     // Set while another screen opens, so a quick second tap does not open it twice.
     private boolean opening;
+    // What waits for the next load: an event to scroll to, and a selection to bring back.
+    private long scrollToId = Event.NO_ID;
+    @Nullable
+    private long[] selectionToRestore;
+    private boolean deleteDialogToRestore;
 
     private final ActivityResultLauncher<Intent> addEventLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
@@ -114,6 +120,9 @@ public class MainActivity extends AppCompatActivity implements EventAdapter.OnEv
         });
         eventList.setLayoutManager(layoutManager);
         eventList.setAdapter(adapter);
+        // The events arrive after the first layout, so the scroll position waits for them.
+        adapter.setStateRestorationPolicy(
+                RecyclerView.Adapter.StateRestorationPolicy.PREVENT_WHEN_EMPTY);
         // Kept across rotation but not saved, so a new launch shows every saved event.
         String savedFilter = savedInstanceState == null
                 ? null : savedInstanceState.getString(STATE_FILTER);
@@ -154,25 +163,22 @@ public class MainActivity extends AppCompatActivity implements EventAdapter.OnEv
         if (filter != null) {
             outState.putString(STATE_FILTER, filter.name());
         }
-        if (adapter.isSelecting()) {
+        // A selection still waiting for its events is saved as it was restored.
+        if (selectionToRestore != null) {
+            outState.putLongArray(STATE_SELECTED_IDS, selectionToRestore);
+        } else if (adapter.isSelecting()) {
             outState.putLongArray(STATE_SELECTED_IDS, adapter.getSelectedIds());
         }
-        outState.putBoolean(STATE_DELETE_SHOWN, deleteDialog != null && deleteDialog.isShowing());
+        outState.putBoolean(STATE_DELETE_SHOWN, deleteDialogToRestore
+                || deleteDialog != null && deleteDialog.isShowing());
     }
 
     @Override
     protected void onRestoreInstanceState(@NonNull Bundle savedInstanceState) {
         super.onRestoreInstanceState(savedInstanceState);
-        // Called after onStart has shown the events, so the selected ones are in the list.
-        long[] selectedIds = savedInstanceState.getLongArray(STATE_SELECTED_IDS);
-        if (selectedIds != null) {
-            adapter.select(selectedIds);
-            startSelection();
-        }
-        // The filter may hide the selected events by now, such as once they have ended.
-        if (savedInstanceState.getBoolean(STATE_DELETE_SHOWN) && adapter.getSelectedCount() > 0) {
-            showDeleteDialog();
-        }
+        // The events are still loading, so the selection comes back once they are shown.
+        selectionToRestore = savedInstanceState.getLongArray(STATE_SELECTED_IDS);
+        deleteDialogToRestore = savedInstanceState.getBoolean(STATE_DELETE_SHOWN);
     }
 
     @Override
@@ -183,7 +189,7 @@ public class MainActivity extends AppCompatActivity implements EventAdapter.OnEv
         if (moreMenu != null) {
             moreMenu.dismiss();
         }
-        database.close();
+        database.closeWhenDone();
         super.onDestroy();
     }
 
@@ -339,12 +345,24 @@ public class MainActivity extends AppCompatActivity implements EventAdapter.OnEv
                 R.drawable.ic_check_circle, Snackbar.LENGTH_SHORT).show();
     }
 
-    /** Scrolls to an event, first showing every event if the filter hides it. */
+    /** Loads the events again and scrolls to this one once it is shown. */
     private void scrollToEvent(long id) {
-        if (adapter.positionOf(id) == RecyclerView.NO_POSITION && filter != null) {
-            filterGroup.clearCheck();
+        scrollToId = id;
+        showEvents();
+    }
+
+    /** Scrolls to the event that waited for this load, first showing every event if hidden. */
+    private void scrollToWaitingEvent() {
+        if (scrollToId == Event.NO_ID) {
+            return;
         }
-        eventList.scrollToPosition(adapter.positionOf(id));
+        if (adapter.positionOf(scrollToId) == RecyclerView.NO_POSITION && filter != null) {
+            // Clearing the filter loads every event, and that load scrolls.
+            filterGroup.clearCheck();
+            return;
+        }
+        eventList.scrollToPosition(adapter.positionOf(scrollToId));
+        scrollToId = Event.NO_ID;
     }
 
     /** Confirms that the event deleted from its details screen is gone. */
@@ -366,11 +384,24 @@ public class MainActivity extends AppCompatActivity implements EventAdapter.OnEv
         snackbar.setAction(R.string.button_undo, v -> {
             // A second tap before the bar closes would insert the same IDs again and crash.
             v.setEnabled(false);
-            database.restoreEvents(events);
-            showEvents();
-            scrollToEvent(events.get(0).getId());
+            EventDatabase.run(this, () -> database.restoreEvents(events),
+                    () -> scrollToEvent(events.get(0).getId()));
         });
         snackbar.show();
+    }
+
+    /** Brings back the selection and the delete dialog from before a rotation. */
+    private void restoreSelection() {
+        if (selectionToRestore != null) {
+            adapter.select(selectionToRestore);
+            startSelection();
+            // The filter may hide the selected events by now, such as once they have ended.
+            if (deleteDialogToRestore && adapter.getSelectedCount() > 0) {
+                showDeleteDialog();
+            }
+        }
+        selectionToRestore = null;
+        deleteDialogToRestore = false;
     }
 
     /** Turns the app bar into a selection bar, where tapping a card selects it. */
@@ -425,26 +456,39 @@ public class MainActivity extends AppCompatActivity implements EventAdapter.OnEv
                         R.plurals.delete_events_message, count))
                 .setNegativeButton(R.string.button_cancel, null)
                 .setPositiveButton(R.string.button_delete, (dialog, which) -> {
-                    database.deleteEvents(events);
                     stopSelection();
-                    showEvents();
-                    showDeletedEvents(events);
+                    EventDatabase.run(this, () -> database.deleteEvents(events), () -> {
+                        showEvents();
+                        showDeletedEvents(events);
+                    });
                 })
                 .show();
     }
 
-    /** Shows the events the filter keeps and their number, or the empty state if there are none. */
+    /** Loads the events the filter keeps on the database thread, then shows them. */
     private void showEvents() {
         LocalDateTime now = LocalDateTime.now();
-        database.completeEndedEvents(now);
-        boolean nothingSaved = database.countEvents() == 0;
+        EventStatus shown = filter;
+        EventDatabase.run(this, () -> {
+            // Completed first, so the events read next already have their saved status.
+            database.completeEndedEvents(now);
+            return Pair.create(database.countEvents(), database.getEvents(shown));
+        }, loaded -> {
+            // A filter chosen since then has started its own load, which replaces this one.
+            if (shown == filter) {
+                showEvents(loaded.second, loaded.first == 0, now);
+            }
+        });
+    }
+
+    /** Shows the loaded events and their number, or the empty state if there are none. */
+    private void showEvents(List<Event> events, boolean nothingSaved, LocalDateTime now) {
         if (nothingSaved && filter != null) {
             // The chips hide while nothing is saved, so the list goes back to every event.
             filterGroup.clearCheck();
             return;
         }
-        List<Event> events = database.getEvents(filter);
-        // The same time, so every card shown as ended is also completed.
+        // The same time as the update, so every card shown as ended is also completed.
         adapter.setEvents(events, now);
         filterBar.setVisibility(nothingSaved ? View.GONE : View.VISIBLE);
         boolean empty = events.isEmpty();
@@ -460,6 +504,7 @@ public class MainActivity extends AppCompatActivity implements EventAdapter.OnEv
         eventCount.setText(getResources().getQuantityString(
                 filter == null ? R.plurals.event_count : filter.getCountRes(),
                 events.size(), events.size()));
+        restoreSelection();
         if (adapter.isSelecting()) {
             // Events no longer shown were deselected, so the number selected may have changed.
             showSelection();
@@ -467,5 +512,6 @@ public class MainActivity extends AppCompatActivity implements EventAdapter.OnEv
             // The More options button shows only while there are cards to select.
             invalidateOptionsMenu();
         }
+        scrollToWaitingEvent();
     }
 }

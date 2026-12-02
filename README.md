@@ -82,9 +82,9 @@ The `Event` table in `events.db`:
   break or change a query.
 - Deleting several events, and undoing it, runs in one transaction, so either
   every event changes or none does.
-- Database calls run on the main thread, as in the brief's SQLite example,
-  because the table stays small. A larger app would run them on a background
-  thread.
+- Database calls run on one background thread, in the order they are asked
+  for, and each result returns to the main thread, so a large table does not
+  hold up the screen. A result is dropped if its screen has closed by then.
 
 ## Module brief
 
