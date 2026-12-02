@@ -1,10 +1,12 @@
 package com.comp1786.logbook.eventtracker;
 
 import android.content.Intent;
+import android.graphics.Rect;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.util.Pair;
 import android.widget.Button;
 import android.widget.EditText;
 
@@ -179,7 +181,7 @@ public class AddEditEventActivity extends AppCompatActivity {
         if (discardDialog != null) {
             discardDialog.dismiss();
         }
-        database.close();
+        database.closeWhenDone();
         super.onDestroy();
     }
 
@@ -316,7 +318,12 @@ public class AddEditEventActivity extends AppCompatActivity {
                 .show();
     }
 
+    /** Checks every field at once, then saves a valid event on the database thread. */
     private void save() {
+        if (!saveButton.isEnabled()) {
+            // An earlier save is still on its way to the database.
+            return;
+        }
         EventValidator.Result<String> name = EventValidator.validateText(textOf(nameInput));
         EventValidator.Result<LocalDate> date = EventValidator.validateDate(textOf(dateInput));
         EventValidator.Result<LocalTime> startTime =
@@ -345,33 +352,71 @@ public class AddEditEventActivity extends AppCompatActivity {
                 organizer.isValid() ? null : getString(R.string.error_organizer_required));
         typeLayout.setError(type.isValid() ? null : getString(R.string.error_type_required));
         statusLayout.setError(status.isValid() ? null : statusError(status.getReason()));
-        long id = eventToEdit == null ? Event.NO_ID : eventToEdit.getId();
-        if (name.isValid() && date.isValid() && EventValidator.isDuplicate(
-                name.getValue(), date.getValue(), id, database.getAllEvents())) {
-            nameLayout.setError(getString(R.string.error_name_duplicate));
+        if (!name.isValid() || !date.isValid()) {
+            // Without a name and a date, there is nothing to compare with the saved events.
+            focusFirstError();
+            return;
         }
 
-        for (TextInputLayout layout : allLayouts()) {
-            if (layout.getError() != null) {
-                layout.getEditText().requestFocus();
-                return;
-            }
-        }
-        Event event = new Event(id, name.getValue(), date.getValue(), startTime.getValue(),
-                endTime.getValue(), location.getValue(), organizer.getValue(), type.getValue(),
-                status.getValue());
-        if (event.equals(eventToEdit)) {
+        long id = eventToEdit == null ? Event.NO_ID : eventToEdit.getId();
+        // Null while a field has an error, so only the duplicate check runs.
+        Event event = firstError() != null ? null : new Event(id, name.getValue(),
+                date.getValue(), startTime.getValue(), endTime.getValue(), location.getValue(),
+                organizer.getValue(), type.getValue(), status.getValue());
+        if (event != null && event.equals(eventToEdit)) {
             // Nothing changed, so there is nothing to save or confirm.
             finish();
             return;
         }
-        if (id == Event.NO_ID) {
-            id = database.insertEvent(event);
-        } else {
-            database.updateEvent(event);
+        saveButton.setEnabled(false);
+        EventDatabase.run(this, () -> {
+            // The check and the write share one task, so a second tap cannot save an event twice.
+            boolean duplicate = EventValidator.isDuplicate(
+                    name.getValue(), date.getValue(), id, database.getAllEvents());
+            long savedId = Event.NO_ID;
+            if (!duplicate && event != null) {
+                if (id == Event.NO_ID) {
+                    savedId = database.insertEvent(event);
+                } else {
+                    database.updateEvent(event);
+                    savedId = id;
+                }
+            }
+            return Pair.create(duplicate, savedId);
+        }, result -> {
+            saveButton.setEnabled(true);
+            if (result.first) {
+                nameLayout.setError(getString(R.string.error_name_duplicate));
+            }
+            if (result.second == Event.NO_ID) {
+                focusFirstError();
+                return;
+            }
+            setResult(RESULT_OK, new Intent().putExtra(EXTRA_EVENT_ID, result.second));
+            finish();
+        });
+    }
+
+    /** Returns the first field that shows an error, or null if every field is valid. */
+    @Nullable
+    private TextInputLayout firstError() {
+        for (TextInputLayout layout : allLayouts()) {
+            if (layout.getError() != null) {
+                return layout;
+            }
         }
-        setResult(RESULT_OK, new Intent().putExtra(EXTRA_EVENT_ID, id));
-        finish();
+        return null;
+    }
+
+    /** Moves to the first field with an error and scrolls it into view. */
+    private void focusFirstError() {
+        TextInputLayout layout = firstError();
+        if (layout != null) {
+            layout.getEditText().requestFocus();
+            // A field that already has the focus would not scroll into view by itself.
+            layout.requestRectangleOnScreen(
+                    new Rect(0, 0, layout.getWidth(), layout.getHeight()));
+        }
     }
 
     private String dateError(EventValidator.Reason reason) {

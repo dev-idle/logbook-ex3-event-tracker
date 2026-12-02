@@ -1,11 +1,14 @@
 package com.comp1786.logbook.eventtracker;
 
+import android.app.Activity;
 import android.content.Context;
 import android.database.Cursor;
 import android.database.DatabaseUtils;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 import android.database.sqlite.SQLiteStatement;
+import android.os.Handler;
+import android.os.Looper;
 
 import androidx.annotation.Nullable;
 
@@ -13,9 +16,13 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
- * Saves events in SQLite, as the module brief's database helper does.
+ * Saves events in SQLite, as the module brief's database helper does, off the main thread.
  */
 public class EventDatabase extends SQLiteOpenHelper {
 
@@ -54,6 +61,10 @@ public class EventDatabase extends SQLiteOpenHelper {
             + "WHERE Status = ? AND (CASE WHEN EndTime > StartTime THEN Date "
             + "ELSE date(Date, '+1 day') END) || ' ' || EndTime <= ?";
 
+    // One thread for every screen, so database work runs in the order it was asked for.
+    private static final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private static final Handler mainThread = new Handler(Looper.getMainLooper());
+
     public EventDatabase(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);
     }
@@ -69,6 +80,34 @@ public class EventDatabase extends SQLiteOpenHelper {
             // Version 2 adds the status, and events saved before it count as upcoming.
             db.execSQL("ALTER TABLE Event ADD COLUMN Status TEXT NOT NULL DEFAULT 'UPCOMING'");
         }
+    }
+
+    /**
+     * Runs database work on the background thread, then gives its result to the main thread,
+     * unless the screen that asked has closed by then.
+     */
+    public static <T> void run(Activity activity, Supplier<T> work, Consumer<T> onDone) {
+        executor.execute(() -> {
+            T result = work.get();
+            mainThread.post(() -> {
+                if (!activity.isDestroyed()) {
+                    onDone.accept(result);
+                }
+            });
+        });
+    }
+
+    /** Runs database work that returns nothing, then tells the main thread it is done. */
+    public static void run(Activity activity, Runnable work, Runnable onDone) {
+        run(activity, () -> {
+            work.run();
+            return null;
+        }, result -> onDone.run());
+    }
+
+    /** Closes the database after the work already waiting for it. */
+    public void closeWhenDone() {
+        executor.execute(this::close);
     }
 
     /** Saves a new event and returns its ID. */

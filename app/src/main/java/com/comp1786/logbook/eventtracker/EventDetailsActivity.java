@@ -2,6 +2,7 @@ package com.comp1786.logbook.eventtracker;
 
 import android.content.Intent;
 import android.os.Bundle;
+import android.util.Pair;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
@@ -53,13 +54,16 @@ public class EventDetailsActivity extends AppCompatActivity {
 
     private EventDatabase database;
     private long eventId;
+    // Null until the first load arrives, so the menu actions wait for it.
     private Event event;
     private AlertDialog deleteDialog;
+    // Set after a rotation, so the dialog comes back once its event has loaded.
+    private boolean deleteDialogToRestore;
     private ListPopupWindow moreMenu;
 
     private final ActivityResultLauncher<Intent> editEventLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(), result -> {
-                // onStart has already shown the saved changes.
+                // onStart is already loading the saved changes.
                 if (result.getResultCode() == RESULT_OK) {
                     IconSnackbar.make(findViewById(R.id.main),
                             getString(R.string.message_event_updated),
@@ -100,15 +104,14 @@ public class EventDetailsActivity extends AppCompatActivity {
     @Override
     protected void onSaveInstanceState(@NonNull Bundle outState) {
         super.onSaveInstanceState(outState);
-        outState.putBoolean(STATE_DELETE_SHOWN, deleteDialog != null && deleteDialog.isShowing());
+        outState.putBoolean(STATE_DELETE_SHOWN, deleteDialogToRestore
+                || deleteDialog != null && deleteDialog.isShowing());
     }
 
     @Override
     protected void onRestoreInstanceState(@NonNull Bundle savedInstanceState) {
         super.onRestoreInstanceState(savedInstanceState);
-        if (savedInstanceState.getBoolean(STATE_DELETE_SHOWN)) {
-            showDeleteDialog();
-        }
+        deleteDialogToRestore = savedInstanceState.getBoolean(STATE_DELETE_SHOWN);
     }
 
     @Override
@@ -119,7 +122,7 @@ public class EventDetailsActivity extends AppCompatActivity {
         if (moreMenu != null) {
             moreMenu.dismiss();
         }
-        database.close();
+        database.closeWhenDone();
         super.onDestroy();
     }
 
@@ -161,12 +164,18 @@ public class EventDetailsActivity extends AppCompatActivity {
     }
 
     private void openEditEvent() {
+        if (event == null) {
+            return;
+        }
         editEventLauncher.launch(new Intent(EventDetailsActivity.this, AddEditEventActivity.class)
                 .putExtra(AddEditEventActivity.EXTRA_EVENT, event));
     }
 
     /** Asks before deleting the event, which then returns RESULT_DELETED. */
     private void showDeleteDialog() {
+        if (event == null) {
+            return;
+        }
         Event deleted = event;
         deleteDialog = new MaterialAlertDialogBuilder(this,
                 R.style.ThemeOverlay_EventTracker_DestructiveDialog)
@@ -174,26 +183,41 @@ public class EventDetailsActivity extends AppCompatActivity {
                 .setMessage(getString(R.string.delete_message, deleted.getName(),
                         EventDates.format(deleted.getDate())))
                 .setNegativeButton(R.string.button_cancel, null)
-                .setPositiveButton(R.string.button_delete, (dialog, which) -> {
-                    database.deleteEvent(deleted.getId());
-                    setResult(RESULT_DELETED, new Intent().putExtra(EXTRA_EVENT, deleted));
-                    finish();
-                })
+                // The screen closes once the row is gone, so the list reloads without it.
+                .setPositiveButton(R.string.button_delete, (dialog, which) -> EventDatabase.run(
+                        this, () -> database.deleteEvent(deleted.getId()), () -> {
+                            setResult(RESULT_DELETED, new Intent().putExtra(EXTRA_EVENT, deleted));
+                            finish();
+                        }))
                 .show();
     }
 
-    /** Shows the saved event as its card would, with the same status text and colors. */
+    /** Loads the saved event on the database thread, then shows it. */
     private void showEvent() {
         // The same steps and time as the list, so the status matches the card.
         LocalDateTime now = LocalDateTime.now();
-        database.completeEndedEvents(now);
-        event = database.getEvent(eventId);
-        if (event == null) {
-            finish();
-            return;
-        }
-        EventCardState state = EventCardState.at(
-                event, now, EventCardState.nextStart(database.getAllEvents(), now));
+        EventDatabase.run(this, () -> {
+            database.completeEndedEvents(now);
+            Event saved = database.getEvent(eventId);
+            EventCardState state = saved == null ? null : EventCardState.at(
+                    saved, now, EventCardState.nextStart(database.getAllEvents(), now));
+            return Pair.create(saved, state);
+        }, loaded -> {
+            event = loaded.first;
+            if (event == null) {
+                finish();
+                return;
+            }
+            showEvent(loaded.second, now);
+            if (deleteDialogToRestore) {
+                deleteDialogToRestore = false;
+                showDeleteDialog();
+            }
+        });
+    }
+
+    /** Shows the loaded event as its card would, with the same status text and colors. */
+    private void showEvent(EventCardState state, LocalDateTime now) {
         EventType type = event.getType();
         nameText.setText(event.getName());
         typeLabel.setText(type.getLabelRes());
